@@ -1,17 +1,40 @@
 alert http any any -> any any (msg:"LOCAL LOLBin - id command output reflected in HTTP response"; flow:established,to_client; file_data; content:"uid="; content:"gid="; distance:0; within:60; classtype:successful-recon-limited; sid:1000001; rev:1;)
 
-alert http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"Detect Command Injection separators in POST Body"; flow: established,to_server; http.method; content: "POST"; http.request_body; pcre:"/(?:\;|%3b|\||%7c|\||&&|%26%26|`|%60|\$|%24|\n|%0a)\s*(?:ping|wget|curl|nc|bash|sh|php|python|perl|whoami|ls|id|mkfifo)/i"; classtype: web-application-attack; sid:1000003; rev:1;)
+drop http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"Detect Command Injection separators in POST Body"; flow: established,to_server; http.method; content: "POST"; http.request_body; pcre:"/(?:\;|%3b|\||%7c|\||&&|%26%26|`|%60|\$|%24|\n|%0a)\s*(?:ping|wget|curl|nc|bash|sh|php|python|perl|whoami|ls|id|mkfifo)/i"; classtype: web-application-attack; sid:1000003; rev:1;)
 
-alert http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"Detect Stored XSS payload in POST Body (DVWA guestbook txtName/mtxMessage)"; flow: established,to_server; http.method; content: "POST"; http.request_body; pcre:"/(?:txtName|mtxMessage)=[^&]*(?:<|%3[Cc])\s*(?:script|img|svg|iframe)/i"; classtype: web-application-attack; sid:1000004; rev:1;)
+drop http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"Detect Stored XSS payload in POST Body (DVWA guestbook txtName/mtxMessage)"; flow: established,to_server; http.method; content: "POST"; http.request_body; pcre:"/(?:txtName|mtxMessage)=[^&]*(?:<|%3[Cc])\s*(?:script|img|svg|iframe)/i"; classtype: web-application-attack; sid:1000004; rev:1;)
 
-alert http $HTTP_SERVERS any -> $EXTERNAL_NET any (msg:"LOCAL Outbound HTTP request from web server to external host - possible C2 payload staging"; flow:established,to_server; http.method; content:"GET"; classtype:trojan-activity; sid:1000005; rev:1;)
+drop http $HTTP_SERVERS any -> $EXTERNAL_NET any (msg:"LOCAL Outbound HTTP request from web server to external host - possible C2 payload staging"; flow:established,to_server; http.method; content:"GET"; classtype:trojan-activity; sid:1000005; rev:2;)
 
-alert http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"LOCAL Executable file extension in multipart upload - possible webshell"; flow:established,to_server; http.method; content:"POST"; http.request_body; content:"filename="; pcre:"/filename=\x22[^\x22]*\.(php[0-9]?|phtml|phar|pht)\x22/i"; classtype:web-application-attack; sid:1000006; rev:1;)
+drop http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"LOCAL Executable file extension in multipart upload - possible webshell"; flow:established,to_server; http.method; content:"POST"; http.request_body; content:"filename="; pcre:"/filename=\x22[^\x22]*\.(php[0-9]?|phtml|phar|pht)\x22/i"; classtype:web-application-attack; sid:1000006; rev:2;)
 
-alert http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"LOCAL Common webshell function signature in unobfuscated multipart upload body"; flow:established,to_server; http.method; content:"POST"; http.request_body; content:"filename="; pcre:"/\.(php[0-9]?|phtml|phar|pht)\x22/i"; pcre:"/(eval\s*\(|system\s*\(|shell_exec\s*\(|passthru\s*\(|base64_decode\s*\(|proc_open\s*\()/i"; classtype:web-application-attack; sid:1000007; rev:1;)
+drop http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"LOCAL Common webshell function signature in unobfuscated multipart upload body"; flow:established,to_server; http.method; content:"POST"; http.request_body; content:"filename="; pcre:"/\.(php[0-9]?|phtml|phar|pht)\x22/i"; pcre:"/(eval\s*\(|system\s*\(|shell_exec\s*\(|passthru\s*\(|base64_decode\s*\(|proc_open\s*\()/i"; classtype:web-application-attack; sid:1000007; rev:2;)
 
 alert tcp $HTTP_SERVERS any -> $EXTERNAL_NET !$HTTP_PORTS (msg:"LOCAL Outbound TCP connection from web server to external host on non-web port - possible raw reverse shell"; flow:to_server,established; threshold:type limit, track by_src, count 2, seconds 300; classtype:trojan-activity; sid:1000008; rev:1;)
 
 pass tcp $HTTP_SERVERS any -> $SIEM_HOST [1514,1515] (msg:"PASS Wazuh agent to manager traffic - known good egress"; flow:to_server,established; sid:1000009; rev:1;)
 
-drop http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"Detect Command Injection separators in POST Body"; flow: established,to_server; http.method; content: "POST"; http.request_body; pcre:"/(?:\;|%3b|\||%7c|\||&&|%26%26|`|%60|\$|%24|\n|%0a)\s*(?:ping|wget|curl|nc|bash|sh|php|python|perl|whoami|ls|id|mkfifo)/i"; classtype: web-application-attack; sid:1000010; rev:1;)
+pass http $HTTP_SERVERS any -> $EXTERNAL_NET any (msg:"PASS Ubuntu package mirror - known good egress"; flow:to_server,established; http.host; content:"ubuntu.com"; endswith; sid:1000018; rev:1;)
+
+drop http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"SQLi Attempt Detected"; flow:to_server,established; http.uri; pcre:"/(%27|'|\")(\s|%20|\+|\/\*.*?\*\/)*(union(\s|%20|\+|\/\*.*?\*\/)+select|select(\s|%20|\+)+.*from|insert(\s|%20|\+)+into|update(\s|%20|\+)+.*set|delete(\s|%20|\+)+from|drop(\s|%20|\+)+(table|database)|order(\s|%20|\+|\/\*.*?\*\/)+by|group(\s|%20|\+|\/\*.*?\*\/)+by|having(\s|%20|\+)+|sleep\s*\(|benchmark\s*\(|waitfor(\s|%20|\+)+delay|information_schema|load_file\s*\(|into(\s|%20|\+)+(out|dump)file|xp_cmdshell|--|#|\/\*)/i"; sid:1000017; rev:4;)
+
+# Rules untuk Catch SYN atau -sS, flag nya mengambil request SYN flag, bukan dari scan ke port yang berbeda
+alert tcp any any -> $HTTP_SERVERS any (msg:"SCAN Nmap SYN scan: banyak SYN dari satu sumber"; flags:S; classtype:attempted-recon; sid:1000011; rev:1;)
+# Rules untuk pola request tanpa flag jika result nya NULL maka bisa dibilang port aktif, jika RST maka port not active
+alert tcp any any -> $HTTP_SERVERS any (msg:"SCAN Nmap NULL scan: paket TCP tanpa flag"; flags:0; classtype:attempted-recon; sid:1000012; rev:1;)
+# Rules untuk pola FIN+PSH+URG dan biasanya jika port aktif tanpa balasan sama dengan NULL scan biasanya
+alert tcp any any -> $HTTP_SERVERS any (msg:"SCAN Nmap Xmas scan: flag FIN+PSH+URG"; flags:FPU; classtype:attempted-recon; sid:1000013; rev:1;)
+# Rules untuk penargetan host(bukan port) yang aktif -sn (hanya kena pada yang masih menggunakan default payload size nmap yaitu 0)
+alert icmp any any -> $HTTP_SERVERS any (msg:"SCAN Nmap ping sweep: ICMP echo kosong ke banyak host"; itype:8; dsize:0; classtype:network-scan; sid:1000014; rev:1;)
+# Rules untuk Catch penggunaan Script -sC NSE script --script (terlalu bergantung dengan user-agent)
+alert http any any -> $HTTP_SERVERS any (msg:"SCAN Nmap NSE: user-agent Nmap scripting engine"; flow:established,to_server; http.user_agent; content:"Nmap Scripting Engine"; nocase; classtype:network-scan; sid:1000015; rev:1;)
+
+drop http any any -> $HTTP_SERVERS any (msg:"WEB-RECON Nikto/SQLMap User-Agent"; flow:to_server,established; http.user_agent; content:"Nikto"; nocase; fast_pattern; sid:1000101; rev:2;)
+
+alert http any any -> $HTTP_SERVERS any (msg:"WEB-RECON Possible scanner - high rate 404 response"; flow:to_client,established; http.stat_code; content:"404"; classtype:web-application-attack; sid:1000102; rev:1;)
+
+alert http any any -> $HTTP_SERVERS any (msg:"WEB-RECON Header FingerPrint Strange"; flow:to_server,established; http.header; content:!"Accept:"; nocase; sid:1000103; rev:1;)
+
+drop http any any -> $HTTP_SERVERS any (msg:"WEB-RECON SqlMap User-Agent"; flow:to_server,established; http.user_agent; content:"sqlmap"; nocase; fast_pattern; sid:1000104; rev:1;)
+
+pass tcp $HTTP_SERVERS any -> 34.54.253.51 443 (msg:"PASS EDR agent Lima Charlie to manager traffic - known good egress"; flow:to_server,established; sid:1000019; rev:1;)
