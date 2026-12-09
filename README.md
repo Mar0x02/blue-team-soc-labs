@@ -87,10 +87,64 @@ Seluruh 5 endpoint victim (Ubuntu Host, Win7, WinXP, WIN AD, Web-Server) sudah p
 | **XSS** ([Reflected](./Labs/web-server-attack/xss/reflected/README.md) → [Stored](./Labs/web-server-attack/xss/stored/README.md) → [DOM](./Labs/web-server-attack/xss/dom/README.md)) | ✅ Done | Reflected: rule `31105`/`31106` ke-detect langsung. Stored: blind spot **replay** ketemu (server gak pernah tau ada payload aktif pas visitor lain buka halaman) — ditutup pake **CSP Report-Only** (browser ngirim violation report independen dari request awal). DOM: fragment (`#...`) gak otomatis exploitable, cuma jalan lewat kombinasi reload+query string, dan request ke server tetap 100% bersih. **Gap detection engineering**: rule CSP `100404` awalnya asumsi "`script-src-elem` = selalu high-confidence", ternyata false positive 100% di modul yang punya inline `<script>` legit sendiri — di-tuning jadi kombinasi blocklist (`100407`) + allowlist (`100408`) |
 | [**JavaScript Attacks**](./Labs/web-server-attack/javascript-attacks/README.md) | ✅ Done | Client-side trust bypass (`md5(rot13(phrase))`) confirmed — token dihitung ulang di Python tanpa buka browser sama sekali, server tetap nerima. Deteksi behavioral (`User-Agent`/`Referer`, bukan payload) confirmed jalan 3 tier (`100501`-`100503`). **Blind spot gak terduga**: decoder bawaan Wazuh gak nyimpen `Referer`/`User-Agent` (butuh sibling decoder tambahan) dan rule custom gak bisa menang ngelawan rule bawaan (`31108`) kalau didesain independen (butuh numpang `if_sid`) — insight: nulis rule yang "benar secara logika" gak cukup tanpa ngerti mesin resolusi SIEM-nya sendiri |
 | [**File Upload**](./Labs/web-server-attack/file-upload/README.md) | ✅ Done | Webshell **b374k** berhasil diupload (bypass hidden field `MAX_FILE_SIZE` via `curl`) dan RCE penuh via UI terminal-nya. **FIM/syscheck** (layer baru, filesystem) confirmed jadi sinyal independen (`554`, "File added") terlepas dari isi request maupun proses; **auditd** (`100300`) confirmed generalisasi penuh ke vektor baru; **Suricata** confirmed kosong total (command dieksekusi dari dalam shell, gak lewat request HTTP baru). `access.log` sempet gagal divalidasi pas Wazuh Manager down, tapi retest berhasil: anomali `User-Agent`/`Referer` di request upload (rapuh, gampang di-spoof) dan anomali method+path (`POST` ke direktori upload, lebih robust) sama-sama confirmed jadi sinyal tambahan |
+| [**Post-Compromise Activity (Full Attack Chain)**](./Labs/web-server-attack/full-attack-chain/README.md) | ✅ Done | Lanjutan dari **File Upload** (webshell udah ada). Fokus bukan privesc penuh, tapi ngumpulin artefak post-compromise (command execution, C2, enumerasi sistem, credential access, akses database) buat evaluasi coverage deteksi & noise alert lintas data source (Wazuh, auditd, access log, dll) |
 
 Klik nama lab di kolom pertama buat baca writeup lengkapnya (payload, step-by-step, GIF evidence).
 
 > **Kesimpulan akhir kedua lab:** SQLi ngajarin *"data-nya ada tapi rule-nya kurang"* (perlu custom rule), Command Injection ngajarin *"data-nya emang gak pernah ada"* (perlu data source baru — NIDS buat network, auditd buat process execution/LOLBin). Detail perbandingan + verifikasi remediasi lengkap ada di [`Labs/web-server-attack/command-injection/README.md`](./Labs/web-server-attack/command-injection/README.md#kesimpulan-akhir--sql-injection-vs-command-injection).
+
+---
+
+### Windows Endpoint Attack Simulation — Win7 (Sysmon)
+
+Kill-chain MITRE ATT&CK end-to-end di **Win7 victim** (`10.10.20.10`, LAN2), masing-masing tahap lanjutan dari tahap sebelumnya, pake **Sysmon** (+ FIM, Suricata) sebagai data source utama (bukan DVWA/web lagi).
+
+| Tahap (MITRE ATT&CK) | Status | Temuan Utama |
+| :--- | :---: | :--- |
+| [**Initial Access** — Phishing via Malicious LNK (T1566.001 + T1204.002)](<./Labs/os-client/Win-7/Initial Access/Phishing via Malicious LNK (T1566.001 + T1204.002)/README.md>) | ✅ Done | File `.lnk` nyamar jadi PDF, command tersembunyi di field `Arguments`. FIM (`554`) + Sysmon (`100601`/`100602`) confirmed nangkep delivery sampai download payload |
+| [**Execution** — PowerShell Download Cradle (T1059.001)](<./Labs/os-client/Win-7/Execution/Command and Scripting Interpreter (T1059.001 - PowerShell)/README.md>) | ✅ Done | Encoded command `Net.WebClient.DownloadString` dari Kali sebagai staging/C2 tiruan — custom rule Sysmon confirmed, termasuk varian bypass flag singkatan (`-enc`/`-nop`) |
+| [**Persistence** — Scheduled Task (T1053.005)](<./Labs/os-client/Win-7/Persistence/Scheduled Task (T1053.005)/README.md>) | ✅ Done | PowerShell dipasang jadi scheduled task auto-run tiap logon; rule korelasi confirmed fire live, termasuk deteksi eksekusi payload task-nya sendiri |
+| [**Discovery** — System and Account Discovery (T1082 + T1087)](<./Labs/os-client/Win-7/Discovery/System and Account Discovery (T1082 + T1087)/README.md>) | ✅ Done | Enumerasi host/OS/user/privilege; rule frequency-burst confirmed fire live |
+| [**Command and Control** — Meterpreter Payload Execution & C2 Callback (T1071 + T1095)](<./Labs/os-client/Win-7/Command and Control/Meterpreter Payload Execution & C2 Callback (T1071 + T1095)/README.md>) | ✅ Done | Lanjutan langsung dari gap di lab Initial Access (2 stage terakhir tadinya lolos Wazuh) — payload `update.exe` (msfvenom) dieksekusi, sesi meterpreter konek balik ke Kali, dideteksi bertingkat (`1000011`-`1000015` Suricata + fix `1000015` revisi) |
+
+---
+
+### WAF — Perbandingan 4 Varian
+
+Lab serangan web (SQLi/XSS/Command Injection) yang sama, diuji ke **4 WAF berbeda** buat bandingin arsitektur deteksi/blocking & integrasi ke Wazuh.
+
+| WAF | Status | Temuan Utama |
+| :--- | :---: | :--- |
+| [**ModSecurity (Build from Scratch)**](./Labs/waf/modsecurity-scratch/README.md) | ✅ Live | Deteksi end-to-end tervalidasi — serangan diblok (403) dan muncul jadi alert Wazuh (`100702`-`100704`, MITRE T1190) |
+| [**ModSecurity + OWASP CRS**](./Labs/waf/modsecurity-crs/README.md) | ✅ Live | 3 skenario (CmdI/SQLi/XSS) diblok CRS 4.30.0 PL1. **Gap tag ditemukan:** command injection cuma nyangkut rule generik karena tag CRS (`attack-rce`) beda dari yang diasumsikan rule Wazuh |
+| [**SafeLine (Semantic Engine)**](./Labs/waf/safeline/README.md) | ✅ Live | Block terbukti jalan (SQLi/XSS/CmdI + Rate Limiting + Allow&Deny). Gap: command injection `\| id` lolos. Rate Limiting & Allow/Deny action **tidak** nyampe Wazuh (di luar cakupan tabel exporter) |
+| [**Sentinel WAF**](./Labs/waf/sentinel-waf/README.md) | ✅ Live | Deteksi end-to-end tervalidasi, command injection gap ditutup custom rule. **Temuan arsitektur:** rule response-phase tercatat "Blocked" di log tapi client beneran nerima konten normal — keterbatasan nginx+ModSecurity block di fase response body |
+
+---
+
+### EDR — LimaCharlie + MITRE Caldera
+
+| Lab | Status | Temuan Utama |
+| :--- | :---: | :--- |
+| [**Full Kill-Chain Validation (Detection-only)**](./Labs/edr/limacharlie/Detection/README.md) | ✅ Done | Validasi visibilitas EDR dari initial access (supply chain compromise via `mini-automation-server`) sampai C2, pake MITRE Caldera sebagai adversary emulation |
+| [**Detection & Response — Kill-Chain Re-Run**](<./Labs/edr/limacharlie/Detection&Response/README.md>) | ✅ Done | Re-run full kill-chain dengan 3 custom D&R response rule (kill process) + FIM live sebelum serangan dimulai. `nohup`-kill confirmed live; jalur persistence via `systemd` lolos (gap, dicatat buat lanjutan) |
+
+---
+
+### SOC Automation — AI+RAG Triage & Correlation
+
+| Lab | Status | Temuan Utama |
+| :--- | :---: | :--- |
+| [**Fase 1 — Ticketing + Notification with AI+RAG Triage**](./Labs/soc-automation/fase-1-ai-rag-triage/README.md) | ✅ Done | Pipeline Wazuh → n8n → Jira + Discord dengan AI+RAG triage sebelum ticket dibuat. Automation (priority mapping, notifikasi) confirmed reliable; akurasi mapping MITRE ATT&CK dari AI+RAG masih item pengembangan (lihat Fase 2) |
+| [**Fase 2 — Full Chain Detection (Correlation): AI Lokal vs Claude Code CLI**](./Labs/soc-automation/fase-2-correlation/README.md) | ✅ Done | Cross-check manual ke Wazuh SIEM confirmed: AI bisa bedain alert "normal" vs "true positive" lewat rekonstruksi raw audit log |
+
+---
+
+### NIDS/NIPS — Suricata (pfSense)
+
+| Lab | Status | Temuan Utama |
+| :--- | :---: | :--- |
+| [**Lab NIDS/NIPS Suricata**](./Labs/nids-nips/README.md) | ✅ Done | Suricata di-upgrade dari IDS-only ke **Inline IPS Mode** (`drop` beneran blok paket). 5 fase: deteksi scan, blokir scan, serangan web, web recon, anomali outbound — semua Gate passed. 7 gap/PR ditemukan & ditutup (SQLi boolean-based, XSS reflected GET, UA scanner generik, redesign threshold beaconing, dll), 2 dikonfirmasi sebagai batasan desain (bukan bug): NULL/Xmas scan di-drop firewall `pf` sebelum sempat nyampe Suricata, Nikto tool asli default-nya mimicking UA browser (bukan rule yang salah) |
 
 ### Sedang Berjalan / Rencana Selanjutnya
 
@@ -102,8 +156,10 @@ Klik nama lab di kolom pertama buat baca writeup lengkapnya (payload, step-by-st
 | Reverse Shell (lanjutan Command Injection) | ✅ Done | Berhasil dapet shell interaktif via LOLBin (mkfifo + nc); confirmed gak ke-detect Wazuh sama sekali (proses maupun koneksi network) |
 | CSP Report-Only + Custom Wazuh Rule (`100403`-`100408`) | ✅ Done | Nutup blind spot XSS replay & DOM XSS fragment lewat browser-side violation reporting — lihat [`web-server-csp-setup.md`](./Infrastructure/web-server-csp-setup.md) |
 | FIM/syscheck — File Integrity Monitoring di Web-Server | ✅ Done | Nangkep file baru di direktori upload (`realtime` + `whodata`), confirmed jadi sinyal independen di lab File Upload (rule `554`) — lihat [`web-server-fim-setup.md`](./Infrastructure/web-server-fim-setup.md) |
-| **Simulasi Full Attack Chain** (initial access → privesc → recon → lateral movement → exfiltration) | ⏳ Pending | Direncanain jadi lab penutup web-server, dari `www-data` sampai objective akhir. Analisis timeline lengkap manual lewat Wazuh Dashboard sebelum lanjut ke AI+RAG |
-| Integrasi Wazuh → Ollama (alert forwarding) + AI+RAG | ⏳ Pending | Setelah full attack chain — biar diuji ke insiden multi-stage yang kompleks, bukan cuma satu alert lab kecil |
+| pfSense — WireGuard Remote Access (M1 → Lab) | ✅ Done | Akses WebGUI pfSense + network LAN1/LAN2 langsung dari M1 (di luar firewall), rule least privilege (`→10.10.10.1:443` doang) — lihat [`pfsense-wireguard-setup.md`](./Infrastructure/pfsense-wireguard-setup.md) |
+| Suricata — Upgrade Inline IPS Mode + Ruleset NIDS/NIPS Lanjutan | ✅ Done | Upgrade dari IDS-only ke Inline IPS Mode (`drop` beneran blok paket, bukan cuma alert) + ruleset scan/web-recon — lihat [`suricata-nids-nips/README.md`](./Infrastructure/suricata-nids-nips/README.md) dan [`Labs/nids-nips/README.md`](./Labs/nids-nips/README.md) |
+| **Pyramid of Pain** (representasi IOC dari lab-lab lain) | ⏳ Planning | Baru folder level `Hash/`+`Ip/` yang dibuat (di [`Labs/pyramid-of-pain/`](./Labs/pyramid-of-pain/README.md)), isinya belum diisi — nunggu IOC nyata dari lab lain, bukan spekulasi |
+| Integrasi Wazuh → Ollama (alert forwarding) + AI+RAG lanjutan | ⏳ Pending | Fase 1 (ticketing+notification) & Fase 2 (correlation) udah selesai (lihat section SOC Automation di atas) — lanjutan berikutnya belum didefinisikan |
 
 ---
 
