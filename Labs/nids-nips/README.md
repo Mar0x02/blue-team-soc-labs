@@ -97,7 +97,16 @@ nmap -sN -p 80 192.168.43.100 -oN lab/logs/f1_null_scan.txt
 | Scan selesai | Tanpa error | ✅ Keduanya `80/tcp open\|filtered` (no response dari target — state ambigu, standar buat stealth scan tipe ini) |
 | Alert muncul | `sid:1000012` (NULL) / `sid:1000013` (Xmas) | ❌ **GAP** — nihil, gak ada alert sama sekali buat kedua sid di log Suricata, padahal rule-nya ada (`flags:0` buat NULL, `flags:FPU` buat Xmas) |
 
-Gap dicatat apa adanya, belum di-debug root cause-nya sesi ini.
+**Root cause dikonfirmasi (debug lanjutan, sesi 2026-12-09):** capture bareng di WAN (`em0`) dan LAN1 (`em1`) pfSense pas scan diulang, pake `timeout 20 tcpdump ... 'tcp[tcpflags] == 0 or tcp[tcpflags] == (tcp-fin|tcp-push|tcp-urg)'` lewat Diagnostics → Command Prompt:
+
+- **WAN (`em0`):** 4 paket tertangkap — 2 `Flags [none]` (NULL) + 2 `Flags [FPU]` (Xmas), dari IP Kali ke WAN IP pfSense.
+- **LAN1 (`em1`):** `0 packets captured`.
+
+![tcpdump WAN: 4 paket NULL+Xmas tertangkap](./asset/f1-03-null-xmas-wan-capture.png)
+
+![tcpdump LAN1: 0 packets captured](./asset/f1-03-null-xmas-lan1-capture.png)
+
+**Kesimpulan:** paketnya **di-drop pfSense sendiri** (firewall stateful `pf`) sebelum sempat nyampe interface LAN1 tempat Suricata ngelihat traffic — bukan masalah syntax rule. Paket TCP pertama yang bukan `SYN` (NULL/Xmas) gak match state conntrack manapun, jadi `pf` nolaknya duluan di titik NAT/WAN sebelum diteruskan ke LAN1. `sid:1000012`/`1000013` gak pernah dapet kesempatan dievaluasi Suricata sama sekali — rule-nya sendiri gak perlu diubah.
 
 ### F1-04: Agresif Scan (Opsional)
 
@@ -291,7 +300,15 @@ nikto -h http://192.168.43.100 -output lab/logs/f4_nikto.txt
 
 ![Suricata Alerts selama Nikto scan: 1000102 + 1000011](./asset/f4-01%20ss%20nikto.png)
 
-**Temuan (belum di-debug, dicatat terbuka):** scan Nikto tool asli **gak keblokir** rule `sid:1000101` ("Nikto/SQLMap User-Agent", scope `content:"Nikto"` di UA) — padahal Nikto v2.6.1 defaultnya ngirim UA yang ngandung string "Nikto". Beda sama tes manual F4-04 di bawah (`curl -A "nikto"`) yang justru ke-drop rule yang sama. Kemungkinan UA string asli Nikto beda format dari yang diasumsikan, belum dikonfirmasi root cause-nya.
+**Temuan — root cause dikonfirmasi (debug lanjutan via `tcpdump` di Web-Server):** scan Nikto tool asli **gak keblokir** rule `sid:1000101` ("Nikto/SQLMap User-Agent", scope `content:"Nikto"` di UA). Capture traffic langsung di wire nunjukin Nikto v2.6.1 di sini **defaultnya ngirim UA browser asli (Chrome spoofed)**, bukan string identifiable kayak versi lama — gak ada kata "Nikto" sama sekali:
+
+```
+User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.6280.45 Safari/537.36
+```
+
+![tcpdump capture: User-Agent asli Nikto v2.6.1 nyamar jadi Chrome](./asset/f4-01-nikto-real-ua-tcpdump.png)
+
+Beda sama tes manual F4-04 (`curl -A "nikto"`) yang ke-drop karena literal nulis string "nikto" sendiri — itu simulasi, bukan representasi behavior tool asli. **Kesimpulan:** `sid:1000101` bukan rule yang salah, tapi batasan desain deteksi berbasis UA-signature — gak efektif buat tool modern yang default-nya mimicking browser asli. Deteksi Nikto tetap kebukti jalan karena **di-backup rule behavior-based** `sid:1000102` (high-rate 404) yang fire konsisten di scan ini.
 
 ### F4-02: Gobuster Directory Enumeration
 
@@ -394,7 +411,15 @@ done
 
 ![Terminal SSH Web-Server: 50x dig query subdomain random ke example.com, selesai normal](./asset/f5-02-dns-query-anomaly-ssh.png)
 
-**Gap dicatat apa adanya:** gak ada rule DNS-specific aktif di ruleset sekarang (custom atau `emerging-dns.rules`) yang nyangkut pola query subdomain acak high-volume — baik dari sisi volume (50 query beruntun) maupun pola string (karakter random, konsisten DGA). PR buat lanjutan kalau mau nutup gap ini.
+**Investigasi lanjutan (sesi 2026-12-09):** kategori ET Open `emerging-dns.rules` dicek — ada di daftar tapi **gak kecentang** (default off). Diaktifin + rules di-update, test diulang — tetep nihil total. **Root cause dikonfirmasi:** `emerging-dns.rules` isinya signature known-bad domain/tunneling pattern, bukan deteksi entropy/random-string generik. Suricata rule syntax gak punya fungsi hitung entropy bawaan, jadi static signature-based NIDS emang bukan tool yang tepat buat true DGA detection (butuh pendekatan statistik/ML eksternal).
+
+**Ditambahin rule heuristic** (`sid:1000022`, base action `alert` — bukan `drop`, karena heuristic ini kasar): match kalau label pertama subdomain ≥20 karakter alfanumerik (`pcre` di `dns.query`). Ini **proxy length-based, bukan entropy asli** — rawan false positive ke subdomain legit yang emang panjang (CDN edge node, S3/Blob bucket hash, Let's Encrypt validation). Detail batasan di `Detection-Engineer/function.md` (gitignored).
+
+**✅ CONFIRMED FIRE LIVE** (re-test ulang dengan payload sama, 50x `dig` subdomain random): `sid:1000022` "DNS Possible DGA - long random subdomain label" fire konsisten tiap query, `10.10.10.10 → 8.8.8.8:53`, class `Potentially Bad Traffic`.
+
+![Suricata Alerts: sid 1000022 fire berkali-kali untuk tiap query random subdomain](./asset/f5-02-dns-dga-sid1000022-alerts.png)
+
+![Terminal SSH Web-Server: dig query subdomain random (contoh oujWTw0Xugj14...), resolve via 127.0.0.53](./asset/f5-02-dns-dga-dig-queries.png)
 
 ### F5-03: Koneksi ke Domain Test Malware (EICAR)
 
@@ -434,7 +459,13 @@ done
 
 ![Suricata Alerts: cuma 2 entri sid 1000008 yang ke-log dari 20x request beacon](./asset/f5-04-suricata-1000008-only-2-alerts.png)
 
-**Gap dicatat (threshold nutupin volume beaconing):** `sid:1000008` punya `threshold:type limit, track by_src, count 2, seconds 300` — artinya Suricata **cuma nge-log maksimal 2 alert per 300 detik per source IP**, walau kondisi rule-nya match di lebih banyak paket (kemungkinan besar semua 20 request match, karena port 443 gak masuk `$HTTP_PORTS`, konsisten temuan sebelumnya). Konsekuensinya: rule ini **gak cocok buat deteksi beaconing beneran** — ciri khas C2 beacon itu justru koneksi berulang konsisten, tapi `type limit` di sini malah mendiamkan sinyal volumenya sendiri setelah 2 hit pertama. PR dicatat: kalau mau deteksi beaconing, butuh pendekatan beda (misal `threshold:type both` buat ngitung tetap nge-log per interval, atau rule terpisah khusus pattern-interval).
+**Gap dikonfirmasi (threshold nutupin volume beaconing):** `sid:1000008` punya `threshold:type limit, track by_src, count 2, seconds 300` — artinya Suricata **cuma nge-log maksimal 2 alert per 300 detik per source IP**, walau kondisi rule-nya match di lebih banyak paket (kemungkinan besar semua 20 request match, karena port 443 gak masuk `$HTTP_PORTS`, konsisten temuan sebelumnya). Konsekuensinya: rule ini **gak cocok buat deteksi beaconing beneran** — ciri khas C2 beacon itu justru koneksi berulang konsisten, tapi `type limit` di sini malah mendiamkan sinyal volumenya sendiri setelah 2 hit pertama.
+
+**✅ DITUTUP & CONFIRMED FIRE LIVE (sesi 2026-12-09):** `threshold:type limit, count 2, seconds 300` diganti `threshold:type threshold, count 5, seconds 60` (rev 1→2). Retest ulang payload sama (20x `curl` interval 3 detik) — `sid:1000008` fire **berkali-kali** sepanjang window test (bukan cuma 2 lalu diam total), ke 2 destination IP beda (`44.209.237.184` + `3.221.253.123` — `httpbin.org` di-DNS-load-balance ke beberapa backend, bukan anomali).
+
+![Suricata Alerts: sid 1000008 fire berkali-kali pasca redesign threshold](./asset/f5-04-suricata-1000008-threshold-retest.png)
+
+**Catatan nuansa (dicatat apa adanya, bukan bug yang dikejar):** fire-nya nge-cluster 2-3x berdekatan per koneksi (sama `SPort`) di tiap beberapa timestamp, bukan tersebar rata tiap ~15 detik kayak dugaan awal (5 beacon × interval 3 detik). Penyebabnya threshold ini ngitung di level **paket** (`flow:to_server,established` — tiap paket ACK/data ke server dalam 1 koneksi HTTPS ikut ke-hitung, bukan cuma 1 per `curl` call), jadi 1 koneksi TLS bisa aja langsung nyumbang >5 match sendiri. Tetep jauh lebih baik dari sebelumnya (`type limit` bikin diam total abis 2 alert) — sinyal "beaconing masih jalan" sekarang kebukti berkelanjutan sepanjang test, cuma granularitasnya per-paket bukan per-request.
 
 ### F5-05: Uji IPS Outbound
 
@@ -459,7 +490,7 @@ curl -o ~/lab/output/eicar2.com http://malware.wicar.org/data/eicar.com
 
 ### Executive Summary
 
-Lab ini nguji Suricata di pfSense (LAN1/`em1`) sebagai NIDS sekaligus NIPS lewat 5 fase: deteksi scan (IDS), pemblokiran scan (IPS), serangan web DVWA (SQLi/XSS/Command Injection), web recon (Nikto/Gobuster/sqlmap), dan anomali outbound (exfiltration/DNS/C2 beacon). Device permanen di **Inline IPS Mode** sepanjang lab (bukan toggle IDS↔IPS per fase sesuai asumsi awal playbook) — keputusan sadar yang diambil di awal (lihat Preparation) supaya hasil jadi bukti *prevention* beneran, bukan cuma *detection*. Semua 5 Gate **PASSED**. Ruleset custom (`custom.rules`, 19 SID + 4 SID web-recon) berhasil ngeblok mayoritas skenario serangan terstruktur, dengan beberapa gap yang terdokumentasi jelas (bukan disembunyikan) buat iterasi lanjutan.
+Lab ini nguji Suricata di pfSense (LAN1/`em1`) sebagai NIDS sekaligus NIPS lewat 5 fase: deteksi scan (IDS), pemblokiran scan (IPS), serangan web DVWA (SQLi/XSS/Command Injection), web recon (Nikto/Gobuster/sqlmap), dan anomali outbound (exfiltration/DNS/C2 beacon). Device permanen di **Inline IPS Mode** sepanjang lab (bukan toggle IDS↔IPS per fase sesuai asumsi awal playbook) — keputusan sadar yang diambil di awal (lihat Preparation) supaya hasil jadi bukti *prevention* beneran, bukan cuma *detection*. Semua 5 Gate **PASSED**. Ruleset custom (`custom.rules`, 19 SID + 5 SID web-recon) berhasil ngeblok mayoritas skenario serangan terstruktur, dengan beberapa gap yang terdokumentasi jelas (bukan disembunyikan) buat iterasi lanjutan.
 
 ### Analisis — Rule yang Efektif
 
@@ -467,27 +498,28 @@ Lab ini nguji Suricata di pfSense (LAN1/`em1`) sebagai NIDS sekaligus NIPS lewat
 |---|---|---|
 | `1000011` SYN scan | ✅ Efektif | `alert` base + `rate_filter` escalation ke `drop` pas volume tinggi (hping3 flood) — per-volume, bukan blanket block |
 | `1000015` Nmap NSE UA | ✅ Efektif | Escalate ke `[Drop]` cepat (`rate_filter count:1/60s`) |
+| `1000012`/`1000013` NULL/Xmas scan | ⚪ Gak pernah dievaluasi | Paket di-drop `pf` (stateful firewall) sebelum nyampe LAN1 — bukan blind spot rule, confirmed via dual-capture WAN+LAN1 (lihat F1-03) |
 | `1000003` Command Injection | ✅ Efektif | Kedua separator (`;`,`\|`) ke-drop konsisten |
 | `1000004` XSS Stored (POST) | ✅ Efektif (scope terbatas) | Cuma nyakup POST guestbook, GET gak ke-cover (lihat gap) |
 | `1000017` SQLi (keyword-based) | ✅ Efektif (scope terbatas) | Nyangkut keyword SQL eksplisit, bukan boolean-based (lihat gap) |
-| `1000101`/`1000104` UA Nikto/sqlmap | ✅ Efektif (sebagian) | sqlmap konsisten ke-drop; Nikto manual curl ke-drop tapi tool asli lolos (open question) |
+| `1000101`/`1000104`/`1000105` UA Nikto/sqlmap/masscan | ✅ Efektif (sebagian) | sqlmap & masscan UA konsisten ke-drop; Nikto manual curl ke-drop tapi tool asli lolos — root cause dikonfirmasi (lihat F4-01): Nikto v2.6.1 default UA mimicking Chrome, bukan batasan rule |
 | `1000102` High-rate 404 | ✅ Efektif | Fire konsisten di Nikto/Gobuster/EICAR 404 test |
 | `1000103` Header fingerprint strange | ✅ Sangat efektif | Fire paling dominan & konsisten di semua scan/recon test |
 | `1000005` Outbound GET drop | ✅ Efektif (scope sempit, by design) | Cuma match `http.method GET` — `HEAD`/`POST`/`PUT` lolos total (dibuktikan eksplisit di F5-01 & F5-03) |
-| `1000008` Outbound non-web-port | ⚠️ Parsial | Alert-only (bukan drop), dan `threshold:type limit` bikin dia gak representatif buat ngukur volume/pola beaconing |
+| `1000008` Outbound non-web-port | ✅ Diperbaiki & confirmed live | Alert-only (bukan drop, by design). `threshold:type limit`→`type threshold` (rev 2) — fire berkala terbukti di retest F5-04, tapi nge-cluster per-paket/per-koneksi, bukan tersebar rata per-request |
 | `1000009`/`1000018`/`1000019` Pass (allowlist) | ✅ Efektif | Ketiganya lahir dari triase nyata (Wazuh, Ubuntu mirror, LimaCharlie EDR), bukan spekulatif |
 
 **Temuan desain penting:** `$HTTP_PORTS` default gak nyakup port 443 — konsekuensinya semua traffic HTTPS keluar (termasuk yang normal) ke-anggep "non-web port" sama `1000008`, bikin rule itu noisy buat apapun yang encrypted. Dan mekanisme blocking Inline Mode ini **per-signature/per-volume** (lewat `rate_filter`), bukan toggle blanket "semua diblokir" — jadi tab **Blocks** (mekanisme Legacy full-IP-ban) gak relevan dipakai sebagai bukti, bukti valid selalu ada di **Alerts log** sebagai tag `[Drop]`.
 
 ### Rekomendasi (Konsolidasi Gap/PR Lanjutan)
 
-1. **SQLi boolean-based** (`' OR '1'='1`, `' AND '1'='1`) — blind spot dikonfirmasi empiris, bahkan ET Open generic gak nangkep. Prioritas tertinggi buat rule baru.
-2. **XSS Reflected (GET)** — custom rule `1000004` scope-nya POST doang (origin lab command-injection/guestbook). ET Open generic udah nutup sebagian (alert), tapi custom rule independen masih kosong.
-3. **NULL scan (`1000012`) & Xmas scan (`1000013`)** — nihil total sepanjang histori log, root cause belum di-debug (apakah paket emang gak sampai ke Suricata, atau syntax `flags:0`/`flags:FPU` gak match).
-4. **UA scanner generik** (masscan, dkk yang gak nge-spoof UA Nikto/sqlmap) — belum ada rule custom yang nyangkut.
-5. **Nikto tool asli vs `curl -A "nikto"` manual** — discrepancy di `1000101`, root cause masih open question, butuh capture paket buat bandingin UA string asli.
-6. **DNS DGA-like query anomaly** — gak ada rule (custom/ET Open) yang nyangkut pola subdomain random high-volume; cek status `emerging-dns.rules`.
-7. **Rule beaconing (`1000008`)** — `threshold:type limit` kontraproduktif buat deteksi pola volume/interval beaconing; pertimbangkan `type both` atau rule terpisah khusus beaconing.
+1. ✅ **SQLi boolean-based** (`' OR '1'='1`, `' AND '1'='1`) — DITUTUP, `sid:1000020` "SQLi Boolean-Based Tautology Attempt" ditambahin ke `custom.rules`.
+2. ✅ **XSS Reflected (GET)** — DITUTUP, `sid:1000021` "Detect Reflected XSS payload in GET Method URL" ditambahin, scope generik param apapun (gak kegantung nama field guestbook).
+3. ✅ **NULL scan (`1000012`) & Xmas scan (`1000013`)** — RESOLVED, root cause dikonfirmasi via dual-capture WAN+LAN1 (lihat F1-03): paket di-drop `pf` (stateful firewall pfSense) sebelum nyampe LAN1, bukan masalah rule. Gak ada fix yang diperlukan di sisi Suricata.
+4. ✅ **UA scanner generik (masscan)** — DITUTUP, `sid:1000105` "WEB-RECON Masscan User-Agent" ditambahin, konsisten pola `1000101`/`1000104`.
+5. ✅ **Nikto tool asli vs `curl -A "nikto"` manual** — RESOLVED, root cause dikonfirmasi via `tcpdump` di Web-Server (lihat F4-01): Nikto v2.6.1 default UA mimicking Chrome, bukan gap rule yang perlu dipatch — deteksi tetap ke-backup `sid:1000102`.
+6. ✅ **DNS DGA-like query anomaly** — DITUTUP (parsial), `sid:1000022` "DNS Possible DGA" ditambahin (`alert`, heuristic length-based ≥20 karakter di `dns.query`). `emerging-dns.rules` dikonfirmasi bukan scope yang tepat (known-bad domain list, bukan entropy detection).
+7. ✅ **Rule beaconing (`1000008`)** — DITUTUP & CONFIRMED FIRE LIVE, `threshold:type limit, count 2, seconds 300` diganti `threshold:type threshold, count 5, seconds 60` (rev 1→2). Retest F5-04 (20x curl interval 3 detik): fire berkali-kali sepanjang window, bukan cuma 2 lalu diam total — tapi nge-cluster per-koneksi (ngitung per-paket, bukan per-request), lihat catatan nuansa di F5-04.
 
 ### Metrik Keberhasilan
 
