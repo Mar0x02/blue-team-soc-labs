@@ -59,9 +59,47 @@ Screenshot: [`asset/discover-states-inventory-1196-hits.png`](asset/discover-sta
 
 Downgrade `curl` motong kernel image update yang lagi pending (`linux-image-7.0.0-44-generic` + trigger `dracut`), dan proses `update-initramfs`-nya **berulang kali ke-SIGKILL (exit 137)** pas `dpkg --configure -a`. Dicurigai OOM dulu (RAM VM cuma 2.5GB) — tapi `dmesg`/`journalctl -k` kosong, gak ada entry OOM/kill sama sekali, `systemd-oomd` juga gak ada di sistem.
 
-Biang keroknya: **`limacharlie.service` masih active & running** di Web-Server (sisa dari lab EDR LimaCharlie+Caldera sebelumnya) — D&R rule custom (`custom-sigma-lnx-detect-command.yml`, "Linux Suspicious Shell Execution") kemungkinan nganggep proses yang modifikasi `/boot`/generate initrd sebagai behavior mencurigakan, terus auto-kill. Konfirmasi: `sudo systemctl stop limacharlie` → retry `dpkg --configure -a` → langsung sukses tanpa kill, gak ada log lokal yang bisa ditrace (arsitektur LimaCharlie: D&R rule jalan cloud-side, sensor cuma eksekusi command).
+Biang keroknya: **`limacharlie.service` masih active & running** di Web-Server (sisa dari lab EDR LimaCharlie+Caldera sebelumnya). Konfirmasi awal: `sudo systemctl stop limacharlie` → retry `dpkg --configure -a` → langsung sukses tanpa kill.
 
-Solusi cepat yang dipake: **stop sementara sensor LimaCharlie** pas proses instalasi/maintenance butuh jalan mulus. Kedepannya dipertimbangkan bikin **exception/scoped D&R rule** biar operasi admin legit (seperti update-initramfs) gak ke-kill terus tiap kali ada instalasi/update package di host yang ada sensor-nya.
+**Root cause rule dikonfirmasi via reproduksi live** (trigger ulang `sudo update-initramfs -u -k all -v` sambil mantau tab Detections LimaCharlie): bukan 1 rule generik, tapi **4 D&R rule fire bersamaan** dalam hitungan detik, semua false positive dari perilaku normal `dracut` pas build initramfs:
+
+1. **Chmod Targeting Sensitive Directories** (`sigma-lnx-proc_creation_lnx_chmod_targeting_sensitive_directories.yml`, severity medium) — dracut `chmod` ratusan file di staging dir-nya sendiri (`/var/tmp/dracut.XXXXXXX/initramfs/...`).
+2. **FIM Detection Alert - modified /tmp** — dracut nulis banyak file ke `/var/tmp` (staging area yang wajar).
+3. **Potential Suspicious Change To Sensitive/Critical Files** — dracut `sed`/modify config (`UseSimpledrm`, dll) buat di-embed ke initrd.
+4. **CRITICAL: Credential File Access from Tmp-Spawned Process** (tag `credential_access_from_tmp`) — dracut nge-`grep` `/etc/passwd`/`/etc/group` (`grep -s ^systemd-net...`, `grep -s ^adm: /etc/...`) dari proses yang di-spawn dari `/var/tmp`, buat nyalin info user/group ke initrd. Perilaku ini legit, tapi polanya identik sama indikator malware yang nyoba curi credential dari proses staging di `/tmp`.
+
+Rule #4 (severity **CRITICAL**) yang jadi pemicu auto-kill — dan ini **bukan community rule yang kebetulan nyenggol**, tapi custom rule buatan sendiri dari lab [EDR Detection & Response](../edr/limacharlie/Detection%26Response/) sebelumnya, yang emang didesain punya **response action beneran** (bukan cuma alert) buat auto-kill proses yang match pattern "credential access dari proses yang di-spawn dari `/tmp`" (skenario aslinya: attacker nyuri `/etc/shadow` dari proses staging di `/tmp`, lihat `nohup-kill` mechanism di lab itu).
+
+Ini **genuine false positive**: `dracut` secara legit juga nge-`grep` `/etc/passwd`/`/etc/group` dari proses yang di-spawn dari `/var/tmp` (staging dir-nya) — bukan buat nyuri credential, tapi buat nyalin data user/group ke initrd. Rule-nya match **pola perilaku** (proses dari `/tmp` + akses file user/group), bukan intent, jadi dracut ikut kena meski aktivitasnya sah.
+
+### Fix: exclusion rule buat dracut (diterapkan & tervalidasi)
+
+Rule [`lnx-response-credential-access-from-tmp.yml`](../../Detection-Engineer/sigma-lima-charlie/lnx-response-credential-access-from-tmp.yml) (`Detection-Engineer/sigma-lima-charlie/`) ditambahin exclusion — skip kill kalau `PARENT/COMMAND_LINE` mengandung `/usr/bin/dracut` (sintaks final pake flag `not: true`, bukan wrapper `op: not` yang sempet salah ditulis):
+
+```yaml
+detect:
+    event: NEW_PROCESS
+    op: and
+    rules:
+        - op: or
+          rules:
+              - op: contains
+                path: event/COMMAND_LINE
+                value: /etc/shadow
+              - op: contains
+                path: event/COMMAND_LINE
+                value: /etc/passwd
+        - op: contains
+          path: event/PARENT/COMMAND_LINE
+          value: /usr/bin/dracut
+          not: true
+```
+
+**Tervalidasi live**: reproduksi ulang `sudo update-initramfs -u -k all -v` setelah rule di-deploy ke LimaCharlie console → proses selesai bersih sampai akhir (`*** Moving image file ... done ***`), gak ada `Killed`, gak perlu stop sensor LimaCharlie lagi.
+
+**Catatan penting — scope exclusion ini sempit by design.** Rule aslinya ternyata jauh lebih luas dari namanya (`credential-access-from-tmp`): logic-nya cuma cek `COMMAND_LINE` mengandung `/etc/shadow`/`/etc/passwd`, **tanpa pernah beneran ngecek asal proses dari `/tmp`** — jadi siapapun (termasuk admin yang ngetik manual) yang jalanin command nyebut `/etc/passwd` bakal ke-kill juga (kebukti: `cat /etc/passwd` langsung di SSH session bikin session itu sendiri ke-disconnect, karena response-nya kill `PARENT_PROCESS_ID`). Opsi nambahin gate "parent harus dari `/tmp`" **sengaja gak dipakai** — itu udah pernah dicoba & kebukti gak reliable di lab [EDR Detection & Response](../edr/limacharlie/Detection%26Response/) (proses yang di-exec lewat wrapper/coreutils multicall nunjukin path binary wrapper-nya, bukan target asli). Tuning lebih lanjut (misal exclude kalau parent command line persis `-bash`, buat ngelindungin shell interaktif admin) **di-defer ke sesi terpisah** — bukan scope lab ini.
+
+Screenshot reproduksi live: [`asset/limacharlie-detections-dracut-chmod-flood.png`](asset/limacharlie-detections-dracut-chmod-flood.png) & [`asset/limacharlie-detections-dracut-chmod-flood-2.png`](asset/limacharlie-detections-dracut-chmod-flood-2.png) (flood detection sebelum fix, 2026-12-10 06:39 UTC).
 
 ## Fase 2 — Malware Detection
 
