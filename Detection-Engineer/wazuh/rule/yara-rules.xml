@@ -1,0 +1,14 @@
+<group name="syscheck,">
+    <rule id="100711" level="7">
+        <if_sid>554</if_sid>
+        <field name="file">hackable/uploads</field>
+        <description>File baru ditambahkan ke direktori upload DVWA - kandidat scan YARA</description>
+    </rule>
+</group>
+
+<group name="yara,malware,">
+    <rule id="100712" level="12">
+        <decoded_as>yara-scan</decoded_as>
+        <description>Malware terdeteksi oleh YARA: $(yara_rule) pada file $(file)</description>
+    </rule>
+</group>

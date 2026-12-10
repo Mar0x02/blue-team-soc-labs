@@ -1,14 +1,14 @@
 # Wazuh XDR Response — Vulnerability Detection + Malware Detection + Active Response
 
-> 🟢 **STATUS: Fase 1 selesai & tervalidasi (2026-12-10).** Fase 2-3 nyusul.
+> 🟢 **STATUS: Fase 1 & Fase 2 selesai & tervalidasi end-to-end (2026-12-10).** Fase 3 (containment beneran) nyusul.
 
 ## Tujuan
 
 Simulasiin alur XDR Wazuh yang collaborative — bukan cuma deteksi, tapi nyambungin kenapa sebuah host rentan, apa yang mendarat di host itu, dan gimana sistem merespons otomatis tanpa analis mencet tombol manual. Tiga fitur Wazuh digabung jadi satu skenario:
 
 1. **Vulnerability Detection** — flag paket vulnerable di Web-Server (Apache/PHP/MySQL stack DVWA yang emang sengaja outdated), jadi *konteks kenapa* box ini kebobolan di lab-lab sebelumnya (SQLi, Command Injection, File Upload).
-2. **Malware Detection** — integrasi VirusTotal/YARA ke FIM yang udah jalan di Web-Server. Replay drop webshell `b374k` (hash udah dicatat di [`Labs/pyramid-of-pain/Hash/README.md`](../pyramid-of-pain/Hash/README.md)) dan liat Wazuh flag otomatis.
-3. **Active Response** — begitu alert malware/webshell fire, trigger response otomatis (block IP attacker / quarantine file / kill proses) — nutup loop dari *detect* ke *contain*, gak berhenti di alert doang.
+2. **Malware Detection** — integrasi **YARA** (custom rule sendiri, bukan VirusTotal — keputusan belajar bikin signature sendiri) ke FIM yang udah jalan di Web-Server. Replay drop webshell `b374k` (hash udah dicatat di [`Labs/pyramid-of-pain/Hash/README.md`](../pyramid-of-pain/Hash/README.md)) dan liat Wazuh flag otomatis.
+3. **Active Response** — begitu FIM detect file baru masuk direktori upload, trigger scan YARA otomatis (real-time, bukan manual), dan alert hasilnya diteruskan ke Jira/Discord lewat pipeline `n8n` yang udah ada. Containment beneran (block IP / quarantine file / kill proses) jadi scope Fase 3.
 
 Target: **Web-Server (`10.10.10.10`)** — udah ada FIM `realtime` jalan dari lab File Upload, jadi pondasinya udah ada.
 
@@ -20,7 +20,7 @@ Alur dites **berurutan dalam 1 skenario** (bukan 3 fitur dites terpisah terus di
 
 - Wazuh Manager (Dell) versi yang kepasang (cek `wazuh-control info` — isi versinya di sini pas mulai Fase 1).
 - Wazuh Agent di Web-Server udah connect & FIM aktif (lihat [`Infrastructure/web-server-fim-setup.md`](../../Infrastructure/web-server-fim-setup.md)).
-- Akun VirusTotal (API key, free tier cukup buat lab-scale) — buat Fase 2.
+- Binary `yara` ke-install di Web-Server (`sudo apt-get install -y yara`, versi `4.5.5-1` dari repo `universe`).
 - Sample webshell `b374k` (`shell.php`) dari lab [File Upload](../web-server-attack/) — hash referensinya udah ada, file-nya di-replay drop ulang buat trigger live.
 
 ---
@@ -101,17 +101,83 @@ detect:
 
 Screenshot reproduksi live: [`asset/limacharlie-detections-dracut-chmod-flood.png`](asset/limacharlie-detections-dracut-chmod-flood.png) & [`asset/limacharlie-detections-dracut-chmod-flood-2.png`](asset/limacharlie-detections-dracut-chmod-flood-2.png) (flood detection sebelum fix, 2026-12-10 06:39 UTC).
 
-## Fase 2 — Malware Detection
+## Fase 2 — Malware Detection (YARA + Active Response)
+
+**Status: selesai & tervalidasi end-to-end (2026-12-10).**
+
+### Desain
+
+```
+File baru di-upload ke hackable/uploads/ (webshell b374k)
+  → FIM syscheck detect "file added" (rule native 554)
+  → custom rule scoping ke path upload (100711, level 7)
+  → Active Response trigger (bind ke rules_id 100711, location local)
+  → script yara-scan.py jalan di Web-Server, scan file pake rule custom
+  → match → ditulis ke /var/log/yara-scan.log
+  → localfile baru di ossec.conf Agent → decoder+rule custom (100712, level 12)
+  → alert "malicious file detected"
+  → Integrator custom-n8n forward (level ≥ 7, threshold yang udah ada dari Fase 1 setup)
+  → n8n: branch baru skip AI+RAG Triage (YARA match udah deterministik, gak butuh AI nebak konteks) → langsung Discord
+```
+
+### Custom YARA rule — [`Detection-Engineer/yara/webshell-b374k.yar`](../../Detection-Engineer/yara/webshell-b374k.yar)
+
+```yara
+rule Webshell_b374k
+{
+    meta:
+        description = "Deteksi webshell PHP b374k (varian 3.2.3)"
+        reference = "https://github.com/b374k/b374k"
+        hash_md5 = "a2115033fc5612bc9a7a3e63ecdd1465"
+
+    strings:
+        $banner = "b374k shell"
+        $easter_egg = "Jayalah Indonesiaku"
+        $repo = "github.com/b374k/b374k"
+        $title_var = "$GLOBALS['title'] = \"b374k\""
+
+    condition:
+        2 of them
+}
+```
+
+Signature diambil dari string banner asli di source `shell.php` (bukan generik), termasuk easter egg unik `"Jayalah Indonesiaku"` yang nyaris mustahil muncul di kode lain. `hash_md5` sengaja cuma ditaro di `meta:` (dokumentasi/provenance), **bukan** dipake sebagai kondisi match (`hash.md5(...)` di `condition:`) — konsisten sama prinsip Pyramid of Pain: hash gampang berubah total cuma dari 1 byte diubah, signature berbasis content/string jauh lebih tahan banting ke modifikasi kecil. `condition: 2 of them` (bukan `all` atau `1`) — toleran kalau 1 string diubah/dihapus, tapi tetep butuh korelasi 2 indikator biar presisi.
+
+**Tervalidasi manual** sebelum di-wire ke Active Response: match ke sample resmi (`hackable/uploads/shell.php`, hash `a2115033...`) dan ke variant lain (`Shell.php`, beda hash tapi masih family `b374k`), **gak match** ke file benign (`index.php` DVWA) maupun webshell lain yang beda family (`shell.php` di webroot, ternyata bukan `b374k`).
+
+### Active Response wiring
+
+- **Rule scoping FIM** (`Detection-Engineer/wazuh/rule/yara-rules.xml`, `100711`, `if_sid 554`, `field name="file"` contains `hackable/uploads`) — biar AR cuma trigger buat file yang masuk direktori upload, bukan di mana pun FIM mantau.
+- **Script Active Response** — [`Detection-Engineer/wazuh/active-response/yara-scan.py`](../../Detection-Engineer/wazuh/active-response/yara-scan.py), dipasang di `/var/ossec/active-response/bin/` Web-Server. Baca alert JSON dari stdin, ambil `syscheck.path`, `subprocess.run(["/usr/bin/yara", ...])` (list args, bukan `shell=True` — gak kena command injection walau nama file attacker-controlled), kalau match tulis 1 baris ke `/var/log/yara-scan.log` (nama file di-strip newline dulu, cegah log injection).
+- **Decoder + rule hasil scan** (`yara-scan` decoder di `sentinel-waf-decoder.xml`, rule `100712` level 12) — parse baris log, raise alert baru.
+- **Config Manager** (`ossec.conf` Dell): `<command><name>yara-scan</name><executable>yara-scan.py</executable></command>` + `<active-response><rules_id>100711</rules_id><location>local</location></active-response>`.
+- **Config Agent** (`ossec.conf` Web-Server): `<localfile>` baru buat `/var/log/yara-scan.log`.
+
+### Debugging: Active Response "ke-dispatch tapi gak pernah jalan"
+
+Setup awal sempet 2x ketinggalan deploy (rule/decoder & config AR cuma masuk ke file repo, lupa di-copy ke live config Manager) — abis itu dibenerin, rule `100711` ke-konfirmasi fire tiap kali file baru masuk upload folder. Tapi Active Response-nya sendiri gak pernah keliatan jalan (log `/var/ossec/logs/active-responses.log` & `/var/log/yara-scan.log` tetep kosong), padahal konfigurasi di kedua sisi (Manager+Agent) udah bener.
+
+Nyalain debug logging (`analysisd.debug=2`, `execd.debug=2`, `remoted.debug=2` di `local_internal_options.conf`) ngebuktiin Manager **beneran ngirim** command ke Agent (`ar-forward.c: Active response sent: #!-execd {...}` — JSON ini sekalian konfirmasi struktur field asli `parameters.alert.syscheck.path` yang dipake script). Sempet curiga ke koneksi Agent↔Manager yang flapping tiap ~5 menit (`Lost connection with manager` berulang) sebagai penyebab delay — tapi pola sebenernya beda: command-nya **ke-terima tapi nyangkut selamanya**, baru keproses kalau service di-restart.
+
+**Root cause dikonfirmasi langsung** — `ps aux` nangkep proses `yara-scan.py` yang masih hidup menit-menitan setelah trigger (state `Ss`, sleeping). Cek `/proc/<pid>/fd/0` → `pipe:[...]` (stdin nyambung ke pipe), `/proc/<pid>/wchan` → `anon_pipe_read`. Artinya script **ngeblok di `json.load(sys.stdin)`**, yang nunggu EOF (pipe bener-bener ketutup) sebelum selesai baca — tapi `wazuh-execd` nulis JSON-nya ke pipe **tanpa pernah nutup ujung tulisnya**. Restart service (`execd` mati) maksa pipe ketutup paksa, baru script yang udah nyangkut itu kebuka blokirnya dan sempet nyelesein kerjaannya pas proses lagi di-terminate — itu kenapa keliatan "akhirnya jalan tapi telat/pas direstart doang".
+
+**Fix**: ganti `json.load(sys.stdin)` jadi baca satu baris doang (`sys.stdin.readline()` → `json.loads(line)`) — berhenti begitu ketemu newline, gak perlu nunggu EOF. Setelah fix, Active Response jalan instan (`< 1 detik` dari file drop sampai `yara-scan.log` ke-tulis), gak ada proses nyangkut lagi (`ps aux` bersih).
+
+### Integrasi n8n — skip AI Triage buat alert YARA
+
+Alert YARA (`rule.id 100712`, level 12, deterministik — udah pasti tau itu apa, gak butuh AI nebak konteks) di-route lewat branch baru di n8n: node IF (`Logic Yara or Not`, `rule.id == 100712`) abis `Logic Enrichment Summary`, branch TRUE langsung ke node HTTP Request POST ke Discord webhook (skip `AI + RAG Triage` dan skip Jira ticketing — keputusan: cukup notifikasi Discord buat alert jenis ini). Branch FALSE (alert lain) tetep lewat flow AI+RAG Triage yang lama, gak keganggu.
+
+**Gotcha field path**: field file path di payload webhook n8n ternyata `{{$json.data.file}}`, **bukan** `{{$json.syscheck.path}}` seperti struktur JSON di pesan internal Active Response (Manager→Agent) — dua struktur ini beda walau sama-sama asal dari alert yang sama. Dikonfirmasi langsung dari isi node Webhook n8n, bukan tebakan.
+
+**Tervalidasi live**: drop file baru → Discord dapet notifikasi lengkap (`Summary`, `Description`, `File`, `Host`, `Rule ID`, `Timestamp` — semua field keisi, gak ada yang kosong) dalam hitungan detik, konsisten di beberapa kali percobaan ulang.
+
+Screenshot: [`asset/n8n-execution-malware-branch-success.png`](asset/n8n-execution-malware-branch-success.png) (eksekusi n8n sukses, branch YARA ter-highlight), [`asset/discord-malware-notification-final-complete.png`](asset/discord-malware-notification-final-complete.png) (notifikasi Discord final, field lengkap).
+
+## Fase 3 — Active Response (containment)
 
 *(belum dimulai)*
 
-Rencana: setup integrasi VirusTotal (atau YARA kalau VT API key jadi masalah) di `ossec.conf` Manager. Replay drop `shell.php` (`b374k`) ke `hackable/uploads/` lewat exploit File Upload yang sama kayak lab sebelumnya. Verifikasi FIM `syscheck` nangkep file baru, lanjut integrasi VT/YARA flag hash-nya sebagai malicious.
-
-## Fase 3 — Active Response
-
-*(belum dimulai)*
-
-Rencana: konfigurasi `<active-response>` block di `ossec.conf`, trigger dari rule alert Fase 2 (malware detected / webshell FIM). Opsi response: `firewall-drop` (block IP attacker yang upload) atau script custom buat quarantine/delete file & kill proses terkait. Verifikasi response ke-trigger otomatis tanpa intervensi manual.
+Fase 2 udah nutup loop *detect* (FIM → YARA scan → alert → notifikasi), tapi belum ada aksi **containment** otomatis. Rencana Fase 3: trigger response beneran begitu rule `100712` (malware detected) fire — opsi `firewall-drop` (block IP attacker yang upload) atau script custom quarantine/delete file + kill proses terkait. Verifikasi response ke-trigger otomatis tanpa intervensi manual analis.
 
 ---
 

@@ -1,0 +1,8 @@
+<decoder name="yara-scan">
+    <prematch>^\S+ yara_match rule=</prematch>
+</decoder>
+<decoder name="yara-scan">
+    <parent>yara-scan</parent>
+    <regex>^\S+ yara_match rule=(\S+) file=(\S+)</regex>
+    <order>yara_rule, file</order>
+</decoder>
