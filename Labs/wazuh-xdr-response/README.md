@@ -1,6 +1,6 @@
 # Wazuh XDR Response — Vulnerability Detection + Malware Detection + Active Response
 
-> 🟢 **STATUS: Fase 1 & Fase 2 selesai & tervalidasi end-to-end (2026-12-10).** Fase 3 (containment beneran) nyusul.
+> 🟢 **STATUS: Fase 1, 2 & 3 selesai & tervalidasi end-to-end (2026-12-11).**
 
 ## Tujuan
 
@@ -173,14 +173,45 @@ Alert YARA (`rule.id 100712`, level 12, deterministik — udah pasti tau itu apa
 
 Screenshot: [`asset/n8n-execution-malware-branch-success.png`](asset/n8n-execution-malware-branch-success.png) (eksekusi n8n sukses, branch YARA ter-highlight), [`asset/discord-malware-notification-final-complete.png`](asset/discord-malware-notification-final-complete.png) (notifikasi Discord final, field lengkap).
 
-## Fase 3 — Active Response (containment)
+## Fase 3 — Containment (File Quarantine)
 
-*(belum dimulai)*
+**Status: selesai & tervalidasi end-to-end (2026-12-11).**
 
-Fase 2 udah nutup loop *detect* (FIM → YARA scan → alert → notifikasi), tapi belum ada aksi **containment** otomatis. Rencana Fase 3: trigger response beneran begitu rule `100712` (malware detected) fire — opsi `firewall-drop` (block IP attacker yang upload) atau script custom quarantine/delete file + kill proses terkait. Verifikasi response ke-trigger otomatis tanpa intervensi manual analis.
+### Desain: scope dipersempit ke file quarantine
+
+Taxonomy containment umum dibahas dulu (metode tergantung jenis ancaman): file berbahaya → quarantine/delete, outbound C2 → block IP, exfiltration → block IP/DNS sinkhole, proses jahat masih jalan → kill process. **Keputusan: Fase 3 cuma scope ke file quarantine** (move file ke direktori terisolasi + `chmod 000`, bukan delete langsung — biar evidence masih ada buat forensik).
+
+Alasan nyempitin scope: webshell PHP `b374k` dieksekusi on-demand per HTTP request lewat worker Apache/PHP-FPM yang ephemeral — gak ada proses persisten yang perlu di-kill. Skenario ini juga gak punya komponen network C2/exfiltration. Nambahin block IP/DNS sinkhole/kill process di sini bakal over-engineering, gak relevan sama skenario nyata lab ini.
+
+### Implementasi
+
+Extend script Active Response yang sama dari Fase 2 ([`yara-scan.py`](../../Detection-Engineer/wazuh/active-response/yara-scan.py)) — begitu YARA match, sebelum ditulis ke log:
+
+```python
+QUARANTINE_DIR = "/var/ossec/quarantine"
+...
+os.makedirs(QUARANTINE_DIR, mode=0o700, exist_ok=True)
+quarantine_name = timestamp.replace(":", "") + "_" + os.path.basename(file_path)
+quarantine_path = os.path.join(QUARANTINE_DIR, quarantine_name)
+shutil.move(file_path, quarantine_path)
+os.chmod(quarantine_path, 0o000)
+```
+
+Nama file di quarantine di-prefix timestamp UTC (cegah collision kalau ada 2 webshell beda match dengan nama file sama). `chmod 000` ngunci total akses — gak ada yang bisa baca/tulis/eksekusi file itu lagi, termasuk owner aslinya (cuma `root` yang bisa tembus lewat `sudo`). Baris log ditambah field `quarantined=<path>`, jadi notifikasi Discord (pipeline n8n Fase 2 yang sama, gak ada perubahan) otomatis ikut bawa path quarantine-nya di `Description` (raw log di-forward apa adanya).
+
+### Tervalidasi live
+
+Upload webshell baru (`shell-v1.php`) ke `hackable/uploads/` → dalam hitungan detik:
+
+- File **ilang** dari `hackable/uploads/` (ke-`move`, bukan copy).
+- Muncul di `/var/ossec/quarantine/2026-12-11T032528Z_shell-v1.php`, permission `----------` (chmod 000 confirmed, bahkan owner aslinya `anang` gak bisa baca tanpa `sudo`).
+- `/var/log/yara-scan.log` baris terakhir: `yara_match rule=Webshell_b374k file=/var/www/html/hackable/uploads/shell-v1.php quarantined=/var/ossec/quarantine/2026-12-11T032528Z_shell-v1.php`.
+- Notifikasi Discord otomatis bawa field `quarantined=...` itu di `Description`, tanpa perubahan apapun di sisi n8n/webhook.
+
+Screenshot: [`asset/discord-quarantine-notification.png`](asset/discord-quarantine-notification.png) (notifikasi Discord dengan field `quarantined`), [`asset/quarantine-dir-chmod000-confirmed.png`](asset/quarantine-dir-chmod000-confirmed.png) (`ls -la` quarantine dir, permission `----------`), [`asset/yara-scan-log-quarantined-field.png`](asset/yara-scan-log-quarantined-field.png) (`tail` log, field `quarantined` terisi).
 
 ---
 
 ## Verifikasi
 
-*(diisi di akhir — ringkasan apakah 3 fase ke-chain end-to-end: vuln context → malware flagged → auto-contained)*
+Full chain ke-3 fase **tervalidasi end-to-end**: Vulnerability Detection kasih konteks kenapa Web-Server rentan (CVE di `curl`/`libcurl4t64`, confirmed live lewat downgrade+round-trip) → Malware Detection nangkep webshell `b374k` yang masuk lewat upload (custom YARA rule, FIM → Active Response → alert `100712`) → Containment otomatis ngunci file-nya (quarantine + `chmod 000`) tanpa intervensi manual analis, notifikasi lengkap sampai ke Discord di setiap fase. Satu-satunya bug besar yang ketemu sepanjang lab ini (`json.load(sys.stdin)` ngeblok nunggu EOF yang gak pernah dikirim `wazuh-execd`) udah di-fix di Fase 2 dan gak muncul lagi di Fase 3.
